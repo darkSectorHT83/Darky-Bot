@@ -30,6 +30,14 @@ TWITCH_INTERNAL_FILE = "twitch_streams_state.json"  # opcionális belső állapo
 YOUTUBE_FILE = "youtube_streams.json"
 YOUTUBE_INTERNAL_FILE = "youtube_streams_state.json"
 
+# PREDB GAMES figyelő
+PREDB_API_URL = "https://api.predb.net/"
+PREDB_GUILD_ID = 419462004240285696
+PREDB_CHANNEL_ID = 1583500224746492136
+PREDB_POLL_SECONDS = 90
+PREDB_STATE_FILE = "predb_games_seen.json"
+PREDB_INITIAL_POST_COUNT = 10  # első induláskor ennyi legfrissebb bejegyzést tesz közzé
+
 # Áttetszőség beállítás (0-100) a státusz oldalon
 TRANSPARENCY = 100
 
@@ -48,6 +56,7 @@ class MyBot(commands.Bot):
         self.loop.create_task(twitch_watcher())
         self.loop.create_task(youtube_watcher())
         self.loop.create_task(kick_watcher())
+        self.loop.create_task(predb_games_watcher())
         # Ha akarsz még egyéb initet (pl. cogs), ide jöhet
 
 bot = MyBot(command_prefix='!', intents=intents)
@@ -1934,6 +1943,181 @@ async def fortnite_season_auto_on_message(message: discord.Message):
             _fortnite_watch_cooldowns.pop(user_key, None)
             save_fortnite_watch_cooldowns(_fortnite_watch_cooldowns)
         print(f"⚠️ Automatikus Fortnite panel hiba: {e}")
+
+# ========================
+# PREDB GAMES FIGYELŐ
+# ========================
+
+def load_predb_seen():
+    """A már közzétett PREDB rekordok azonosítóinak betöltése."""
+    try:
+        with open(PREDB_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return set(str(x) for x in data.get("seen_ids", []))
+    except (FileNotFoundError, json.JSONDecodeError, AttributeError, TypeError):
+        return set()
+
+
+def save_predb_seen(seen_ids):
+    """Állapotmentés, hogy bot-újraindítás után se legyen duplikált poszt."""
+    temp_file = PREDB_STATE_FILE + ".tmp"
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump({"seen_ids": list(seen_ids)[-2000:]}, f, ensure_ascii=False, indent=2)
+    os.replace(temp_file, PREDB_STATE_FILE)
+
+
+async def fetch_predb_games(session):
+    """A PREDB hivatalos API-jából lekéri a legfrissebb GAMES bejegyzéseket."""
+    params = {
+        "section": "GAMES",
+        "limit": 20,
+        "order_by": "pretime",
+        "sort": "DESC",
+    }
+    async with session.get(
+        PREDB_API_URL,
+        params=params,
+        timeout=aiohttp.ClientTimeout(total=25),
+    ) as response:
+        if response.status != 200:
+            body = await response.text()
+            raise RuntimeError(f"PREDB API HTTP {response.status}: {body[:300]}")
+        payload = await response.json(content_type=None)
+
+    if payload.get("status") != "success":
+        raise RuntimeError(f"PREDB API hiba: {payload.get('message') or 'ismeretlen válasz'}")
+
+    return payload.get("data") or []
+
+
+def make_predb_embed(release):
+    """Modern Discord panel egy PREDB release-bejegyzéshez."""
+    name = str(release.get("release") or "Ismeretlen kiadás")
+    release_url = str(release.get("url") or "")
+    if release_url.startswith("/"):
+        release_url = "https://predb.net" + release_url
+    elif not release_url.startswith("http"):
+        release_url = "https://predb.net/"
+
+    try:
+        status = int(release.get("status", 0) or 0)
+    except (TypeError, ValueError):
+        status = 0
+
+    status_labels = {
+        0: ("🟢 Érvényes bejegyzés", discord.Color.from_rgb(46, 204, 113)),
+        1: ("🔴 NUKE", discord.Color.from_rgb(231, 76, 60)),
+        2: ("🟢 UNNUKED", discord.Color.from_rgb(46, 204, 113)),
+        3: ("⚫ DELPRE", discord.Color.from_rgb(127, 140, 141)),
+        4: ("🟢 UNDELPRE", discord.Color.from_rgb(46, 204, 113)),
+    }
+    status_text, color = status_labels.get(
+        status, ("ℹ️ Ismeretlen státusz", discord.Color.blurple())
+    )
+
+    embed = discord.Embed(
+        title=f"🎮 {name[:245]}",
+        url=release_url,
+        description="Új játékkiadás került fel a PREDB GAMES adatbázisába.",
+        color=color,
+    )
+
+    group = str(release.get("group") or "Nincs megadva")
+    files_count = release.get("files")
+    size_mb = release.get("size")
+    embed.add_field(name="🏷️ Release csoport", value=f"`{group[:100]}`", inline=True)
+    embed.add_field(
+        name="📦 Fájlok",
+        value=str(files_count) if files_count is not None else "N/A",
+        inline=True,
+    )
+
+    try:
+        size_text = f"{float(size_mb):,.1f} MB".replace(",", " ")
+    except (TypeError, ValueError):
+        size_text = "N/A"
+    embed.add_field(name="💾 Méret", value=size_text, inline=True)
+    embed.add_field(name="📊 Állapot", value=status_text, inline=False)
+
+    reason = str(release.get("reason") or "").strip()
+    if status != 0 and reason:
+        embed.add_field(name="ℹ️ Megjegyzés", value=reason[:900], inline=False)
+
+    try:
+        pretime = int(release.get("pretime"))
+        if pretime > 0:
+            embed.timestamp = datetime.fromtimestamp(pretime, tz=timezone.utc)
+    except (TypeError, ValueError, OSError, OverflowError):
+        pass
+
+    embed.set_author(name="PREDB • GAMES RELEASE FIGYELŐ")
+    embed.set_footer(text="Forrás: predb.net • Automatikus adatbázis-figyelés")
+    return embed
+
+
+async def predb_games_watcher():
+    """Új GAMES bejegyzések figyelése és közzététele a megadott Discord-csatornában."""
+    await bot.wait_until_ready()
+    print("🔁 PREDB GAMES figyelő elindult.")
+
+    seen_ids = load_predb_seen()
+    first_run = not os.path.exists(PREDB_STATE_FILE)
+
+    while not bot.is_closed():
+        try:
+            channel = bot.get_channel(PREDB_CHANNEL_ID)
+            if channel is None:
+                channel = await bot.fetch_channel(PREDB_CHANNEL_ID)
+
+            if getattr(channel, "guild", None) is None or channel.guild.id != PREDB_GUILD_ID:
+                raise RuntimeError(
+                    "A PREDB csatorna nem a beállított Discord-szerverhez tartozik."
+                )
+
+            async with aiohttp.ClientSession(
+                headers={"User-Agent": "DarkSectorDiscordBot/1.0"}
+            ) as session:
+                releases = await fetch_predb_games(session)
+
+            # A legújabbakat visszafelé küldjük, így a csatornában időrendben jelennek meg.
+            releases = sorted(
+                releases,
+                key=lambda item: int(item.get("pretime") or 0),
+            )
+
+            if first_run:
+                releases = releases[-PREDB_INITIAL_POST_COUNT:]
+                print(
+                    f"ℹ️ PREDB első indítás: {len(releases)} legfrissebb bejegyzés közzététele."
+                )
+
+            for release in releases:
+                release_key = str(release.get("id") or release.get("release") or "").strip()
+                if not release_key or release_key in seen_ids:
+                    continue
+
+                try:
+                    await channel.send(embed=make_predb_embed(release))
+                    seen_ids.add(release_key)
+                    save_predb_seen(seen_ids)
+                    print(f"🎮 PREDB bejegyzés közzétéve: {release.get('release')}")
+                    await asyncio.sleep(1.2)  # Discord rate limit kímélése
+                except Exception as send_error:
+                    print(f"⚠️ PREDB panelküldési hiba ({release_key}): {send_error}")
+                    # Küldési hiba esetén nem jelöljük látottnak, következő körben újrapróbálja.
+
+            first_run = False
+            if not os.path.exists(PREDB_STATE_FILE):
+                save_predb_seen(seen_ids)
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"⚠️ PREDB GAMES figyelő hiba: {e}")
+            traceback.print_exc()
+
+        await asyncio.sleep(PREDB_POLL_SECONDS)
+
 
 # ------------------------
 # Main indítás (Render kompatibilis)
