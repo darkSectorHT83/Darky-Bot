@@ -37,6 +37,7 @@ PREDB_CHANNEL_ID = 1583500224746492136
 PREDB_POLL_SECONDS = 90
 PREDB_STATE_FILE = "predb_games_seen.json"
 PREDB_INITIAL_POST_COUNT = 10  # első induláskor ennyi legfrissebb bejegyzést tesz közzé
+PREDB_CRACK_NOTIFY_USER_ID = 419451608485593089  # privát értesítés crack.txt találatnál
 
 # Áttetszőség beállítás (0-100) a státusz oldalon
 TRANSPARENCY = 100
@@ -2002,18 +2003,30 @@ def load_predb_crack_keywords():
         return []
 
 
-def get_predb_title_color(name, fallback_color):
-    """Kulcsszó szerinti panelkiemelés. A crack.txt találat elsőbbséget élvez."""
+def get_predb_title_type(name):
+    """A cím alapján meghatározza a kiemelést; crack.txt találat az első."""
     title = name.casefold()
     crack_keywords = load_predb_crack_keywords()
 
     if any(keyword in title for keyword in crack_keywords):
-        return discord.Color.from_rgb(231, 76, 60)  # piros
+        return "crack"
     if "update" in title:
-        return discord.Color.from_rgb(243, 156, 18)  # narancssárga
+        return "update"
     if "trainer" in title:
-        return discord.Color.from_rgb(46, 204, 113)  # zöld
-    return fallback_color
+        return "trainer"
+    return "default"
+
+
+def get_predb_title_color(name, fallback_color=None):
+    """A PREDB panel oldalsávjának színe a kért címprioritás szerint."""
+    title_type = get_predb_title_type(name)
+    colors = {
+        "crack": discord.Color.from_rgb(231, 76, 60),      # piros
+        "update": discord.Color.from_rgb(243, 156, 18),   # narancssárga
+        "trainer": discord.Color.from_rgb(46, 204, 113),  # zöld
+        "default": discord.Color.from_rgb(52, 152, 219),  # kék
+    }
+    return colors[title_type]
 
 
 def make_predb_embed(release):
@@ -2040,11 +2053,18 @@ def make_predb_embed(release):
     status_text, color = status_labels.get(
         status, ("ℹ️ Ismeretlen státusz", discord.Color.blurple())
     )
-    # A cím kulcsszavai felülírják a státusz szerinti alapszínt.
-    color = get_predb_title_color(name, color)
+    # A release címe határozza meg a panel színét, nem a PREDB státusz.
+    title_type = get_predb_title_type(name)
+    color = get_predb_title_color(name)
+    title_marker = {
+        "crack": "🔴",
+        "update": "🟠",
+        "trainer": "🟢",
+        "default": "🔵",
+    }[title_type]
 
     embed = discord.Embed(
-        title=f"🎮 {name[:245]}",
+        title=f"{title_marker} 🎮 {name[:240]}",
         url=release_url,
         description="Új játékkiadás került fel a PREDB GAMES adatbázisába.",
         color=color,
@@ -2125,10 +2145,32 @@ async def predb_games_watcher():
                     continue
 
                 try:
+                    release_name = str(release.get("release") or "Ismeretlen kiadás")
                     await channel.send(embed=make_predb_embed(release))
                     seen_ids.add(release_key)
                     save_predb_seen(seen_ids)
-                    print(f"🎮 PREDB bejegyzés közzétéve: {release.get('release')}")
+                    print(f"🎮 PREDB bejegyzés közzétéve: {release_name}")
+
+                    # Crack-találat esetén egyszeri privát értesítés a megadott felhasználónak.
+                    if get_predb_title_type(release_name) == "crack":
+                        try:
+                            notify_user = bot.get_user(PREDB_CRACK_NOTIFY_USER_ID)
+                            if notify_user is None:
+                                notify_user = await bot.fetch_user(PREDB_CRACK_NOTIFY_USER_ID)
+                            release_url = str(release.get("url") or "")
+                            if release_url.startswith("/"):
+                                release_url = "https://predb.net" + release_url
+                            elif not release_url.startswith("http"):
+                                release_url = "https://predb.net/"
+                            await notify_user.send(
+                                "🚨 **PREDB GAMES – crack.txt találat!**\n"
+                                f"**Release:** `{release_name}`\n"
+                                f"**Adatlap:** {release_url}"
+                            )
+                            print(f"📩 Crack értesítés elküldve: {PREDB_CRACK_NOTIFY_USER_ID}")
+                        except Exception as dm_error:
+                            print(f"⚠️ Crack privát üzenet küldése nem sikerült: {dm_error}")
+
                     await asyncio.sleep(1.2)  # Discord rate limit kímélése
                 except Exception as send_error:
                     print(f"⚠️ PREDB panelküldési hiba ({release_key}): {send_error}")
