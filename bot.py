@@ -1990,6 +1990,32 @@ async def fetch_predb_games(session):
     return payload.get("data") or []
 
 
+def load_predb_crack_keywords():
+    """A crack.txt minden sorát kulcsszóként olvassa; módosítás után is frissül."""
+    try:
+        with open("crack.txt", "r", encoding="utf-8-sig") as f:
+            return [line.strip().casefold() for line in f if line.strip()]
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        print(f"⚠️ crack.txt olvasási hiba: {e}")
+        return []
+
+
+def get_predb_title_color(name, fallback_color):
+    """Kulcsszó szerinti panelkiemelés. A crack.txt találat elsőbbséget élvez."""
+    title = name.casefold()
+    crack_keywords = load_predb_crack_keywords()
+
+    if any(keyword in title for keyword in crack_keywords):
+        return discord.Color.from_rgb(231, 76, 60)  # piros
+    if "update" in title:
+        return discord.Color.from_rgb(243, 156, 18)  # narancssárga
+    if "trainer" in title:
+        return discord.Color.from_rgb(46, 204, 113)  # zöld
+    return fallback_color
+
+
 def make_predb_embed(release):
     """Modern Discord panel egy PREDB release-bejegyzéshez."""
     name = str(release.get("release") or "Ismeretlen kiadás")
@@ -2014,6 +2040,8 @@ def make_predb_embed(release):
     status_text, color = status_labels.get(
         status, ("ℹ️ Ismeretlen státusz", discord.Color.blurple())
     )
+    # A cím kulcsszavai felülírják a státusz szerinti alapszínt.
+    color = get_predb_title_color(name, color)
 
     embed = discord.Embed(
         title=f"🎮 {name[:245]}",
